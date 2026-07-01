@@ -1,0 +1,95 @@
+# Cleo desktop — public update channel. Builds Windows + macOS from the PRIVATE
+# source (california-pools-ui, pulled read-only via a deploy key), signs the
+# updater artifacts, and publishes ONE release here (public) whose latest.json
+# carries BOTH platforms — so the installed app can self-update anonymously.
+name: Release (Windows + macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'california-pools-ui ref to build'
+        default: 'main'
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: 'macos-latest'
+            args: '--target aarch64-apple-darwin'
+          - platform: 'windows-latest'
+            args: ''
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Checkout private source (read-only deploy key)
+        uses: actions/checkout@v4
+        with:
+          repository: DrinkGio/california-pools-ui
+          ref: ${{ github.event.inputs.ref || 'main' }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+
+      - name: Setup Node (LTS)
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: 'npm'
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin' || '' }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build + upload to the (draft) release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          # draft first so both matrix jobs append cleanly (no race, no half-published release)
+          tagName: cleo-v__VERSION__
+          releaseName: 'Cleo Desktop __VERSION__'
+          releaseBody: 'Auto-update channel — Windows .exe/.msi + macOS .dmg. Install the file for your OS.'
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }}
+
+  # Once BOTH platforms are uploaded, publish the release so /releases/latest serves it.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the newest draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName,isDraft --jq '.[0] | select(.isDraft==true) | .tagName')
+          if [ -n "$tag" ]; then
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+            echo "published $tag"
+          else
+            echo "no draft release to publish"
+          fi
